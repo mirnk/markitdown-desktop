@@ -1,0 +1,6 @@
+/release/
+/*.exe
+/бэкап/
+/MarkItDownData/
+__pycache__/
+*.pyc
