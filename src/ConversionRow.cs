@@ -25,7 +25,7 @@ namespace MarkItDownDesktop
         internal string Output { get; private set; }
         internal string Detail { get; private set; }
         private string DirectoryName { get; set; }
-        internal bool CanConvert { get { return State != "Saved" && State != "Skipped"; } }
+        internal bool CanConvert { get { return State != "Saved" && State != "Skipped" && State != "Unchanged"; } }
         internal bool HasResult { get { return Output != null || Detail != null; } }
 
         public event PropertyChangedEventHandler PropertyChanged;
@@ -42,6 +42,8 @@ namespace MarkItDownDesktop
                 case "Empty": StatusLabel = "Нет текста"; break;
                 case "Failed": StatusLabel = "Ошибка"; break;
                 case "Skipped": StatusLabel = "Пропущен"; break;
+                case "Unchanged": StatusLabel = "Без изменений"; break;
+                case "Conflict": StatusLabel = "Конфликт"; break;
                 case "Canceled": StatusLabel = "Остановлен"; break;
                 default: StatusLabel = "В очереди"; break;
             }

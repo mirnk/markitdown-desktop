@@ -62,12 +62,13 @@ $installedExe = Join-Path $outputStage 'MarkItDown-Desktop.exe'
 $portableExe = Join-Path $outputStage $portableName
 $manifest = Join-Path $source 'app.manifest'
 $engine = Join-Path $source 'engine.py'
+$folderUpdate = Join-Path $source 'folder_update.py'
 $icon = Join-Path $source 'app.ico'
 $explorerFormats = Join-Path $source 'explorer-formats.txt'
 $files = Get-ChildItem -LiteralPath $source -Filter '*.cs' | ForEach-Object FullName
 $framework = Split-Path -Parent $csc
 $references = @(
-    'System.Web.Extensions.dll', 'System.IO.Compression.dll', 'System.IO.Compression.FileSystem.dll',
+    'System.Web.Extensions.dll', 'System.IO.Compression.dll', 'System.IO.Compression.FileSystem.dll', 'System.Net.Http.dll',
     'System.Xaml.dll', 'System.Runtime.dll', 'System.Runtime.WindowsRuntime.dll', "$framework\WPF\WindowsBase.dll",
     "$framework\WPF\PresentationCore.dll", "$framework\WPF\PresentationFramework.dll"
 ) | ForEach-Object { "/reference:$_" }
@@ -80,6 +81,7 @@ function Build-App([string]$Destination, [switch]$Portable) {
     & $csc /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /utf8output `
         @defines @references @winmd @views "/win32manifest:$manifest" "/win32icon:$icon" "/out:$Destination" `
         "/resource:$python,python.zip" "/resource:$pip,pip.whl" "/resource:$engine,engine.py" `
+        "/resource:$folderUpdate,folder_update.py" `
         "/resource:$explorerFormats,explorer-formats.txt" @files
     if ($LASTEXITCODE -ne 0) {
         throw "Compilation failed (exit code $LASTEXITCODE)."
@@ -112,9 +114,12 @@ if (-not $InnoSetup -or -not (Test-Path -LiteralPath $InnoSetup -PathType Leaf))
 }
 
 $registryFile = Join-Path $outputStage 'explorer-registry.inc'
-$registryEntries = foreach ($extension in Get-Content -LiteralPath $explorerFormats) {
+$verbs = foreach ($extension in Get-Content -LiteralPath $explorerFormats) {
     if ($extension -notmatch '^\.[a-z0-9]+$') { throw "Invalid shell extension: $extension" }
-    $verb = "Software\Classes\SystemFileAssociations\$extension\shell\MarkItDownDesktop.Convert"
+    "Software\Classes\SystemFileAssociations\$extension\shell\MarkItDownDesktop.Convert"
+}
+$verbs = @($verbs) + 'Software\Classes\Directory\shell\MarkItDownDesktop.Convert'
+$registryEntries = foreach ($verb in $verbs) {
     'Root: HKCU; Subkey: "{0}"; ValueType: string; ValueName: ""; ValueData: "{{cm:ExplorerVerb}}"; Flags: uninsdeletekey' -f $verb
     'Root: HKCU; Subkey: "{0}"; ValueType: string; ValueName: "Icon"; ValueData: """{{app}}\MarkItDown-Desktop.exe"",0"' -f $verb
     'Root: HKCU; Subkey: "{0}"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"' -f $verb

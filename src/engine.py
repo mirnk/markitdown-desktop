@@ -1,5 +1,6 @@
 import codecs
 import contextlib
+from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, distribution, entry_points, version
 import json
 import mimetypes
@@ -31,6 +32,7 @@ OFFICE_EXTRAS = {
     ".msg": "outlook",
 }
 AUDIO_TYPES = {".wav", ".mp3", ".m4a", ".mp4"}
+OCR_IMAGES = {".bmp", ".jpeg", ".jpg", ".png", ".tif", ".tiff"}
 CLOUD_EXTRAS = {"docintel": "az-doc-intel", "content": "az-content-understanding"}
 KNOWN_EXTRAS = set(OFFICE_EXTRAS.values()) | set(CLOUD_EXTRAS.values()) | {
     "audio-transcription"
@@ -231,12 +233,20 @@ class Backends:
         self.private_folder, self.private_extras = read_active(PACKAGES)
         self.private = probe(PYTHON, self.private_folder, stop) if self.private_folder else None
         self.previous = []
-        for name in ("runtime-2.0.0", "runtime-1.0.0"):
-            previous, _ = read_active(RUNTIME.parent / name / "packages")
+        runtime_version = re.compile(r"runtime-(\d+)\.(\d+)\.(\d+)")
+        older = [(tuple(map(int, match.groups())), folder) for folder in RUNTIME.parent.iterdir()
+                 if folder != RUNTIME and (match := runtime_version.fullmatch(folder.name))]
+        bundled_abi = f"python{sys.version_info.major}{sys.version_info.minor}._pth"
+        for _, folder in sorted(older, reverse=True):
+            if not (folder / bundled_abi).is_file():
+                continue
+            previous, _ = read_active(folder / "packages")
             if previous and previous.is_dir():
                 candidate = probe(PYTHON, previous, stop)
                 if candidate:
                     self.previous.append(candidate)
+                    if len(self.previous) == 3:
+                        break
         self.failed_installs = {}
 
     def candidates(self):
@@ -369,9 +379,8 @@ def output_path(path, output_folder):
     return folder / (path.stem + ".md")
 
 
-def save_markdown(markdown_path, path, skip, stop):
-    folder = path.parent
-    stem = path.stem
+@contextlib.contextmanager
+def staged_markdown(markdown_path, folder, stop):
     temp = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -382,6 +391,18 @@ def save_markdown(markdown_path, path, skip, stop):
                 while chunk := source.read(1024 * 1024):
                     check_stop(stop)
                     file.write(chunk)
+            file.flush()
+            os.fsync(file.fileno())
+        yield temp
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def save_markdown(markdown_path, path, skip, stop):
+    folder = path.parent
+    stem = path.stem
+    with staged_markdown(markdown_path, folder, stop) as temp:
         number = 1
         while True:
             check_stop(stop)
@@ -395,9 +416,6 @@ def save_markdown(markdown_path, path, skip, stop):
                 if skip:
                     return {"skipped": str(target)}
                 number += 1
-    finally:
-        if temp is not None:
-            temp.unlink(missing_ok=True)
 
 
 def cloud_result(path, stream_info, options):
@@ -506,23 +524,38 @@ def run_ocr(app, path, options, markdown_path, stop):
         raise EngineError("OCR Windows не вернул результат обработки.") from error
 
 
-def make_jobs(files, output_folder, options, backends, stop):
+@dataclass
+class Job:
+    path: Path
+    output: Path
+    options: dict
+    extras: set
+    result: dict | None
+    plan: tuple | None
+
+
+def make_jobs(files, output_folder, options, stop, update, auto_ocr):
     jobs = []
     for file in files:
         check_stop(stop)
         path = Path(file)
         output = output_path(path, output_folder)
-        extras, result = set(), None
+        job_options = options
+        if auto_ocr and path.suffix.lower() in OCR_IMAGES:
+            job_options = options | {"mode": "ocr"}
+        extras, result, plan = set(), None, None
         try:
             if not path.is_file():
                 raise EngineError("Исходный файл не найден или недоступен.")
-            if options["skip"] and output.exists():
+            if update is not None:
+                plan, result = update.plan(path)
+            elif options["skip"] and output.exists():
                 result = {"skipped": str(output)}
-            elif backends is not None:
-                extras = required_extras(path, options)
-        except (EngineError, OSError) as error:
+            if result is None and job_options["mode"] != "ocr":
+                extras = required_extras(path, job_options)
+        except (EngineError, OSError, ValueError) as error:
             result = {"error": error_text(error, options)}
-        jobs.append((path, output, extras, result))
+        jobs.append(Job(path, output, job_options, extras, result, plan))
     return jobs
 
 
@@ -542,11 +575,9 @@ def run():
             except LookupError as error:
                 raise EngineError("Неизвестная кодировка. Пример: windows-1251 или utf-8.") from error
 
-        backends = None
-        if options.get("mode") != "ocr":
+        if action != "convert":
             emit("status", text="Проверяем установленный MarkItDown…")
             backends = Backends(stop)
-        if action != "convert":
             candidate = backends.select(set()) if action == "prepare" else backends.available(set())
             if candidate:
                 report_backend(candidate)
@@ -557,10 +588,23 @@ def run():
                 emit("plugins", text="\n".join(names))
             return
 
-        jobs = make_jobs(request["files"], request["output"], options, backends, stop)
+        auto_ocr = request.get("auto_ocr", False)
+        update = None
+        if source := request.get("update_source"):
+            # The bundled Python uses a closed path list, even for the directory of this script.
+            sys.path.insert(0, str(Path(__file__).parent))
+            from folder_update import FolderUpdate
+
+            emit("status", text="Проверяем, какие файлы изменились…")
+            update = FolderUpdate(source, request["output"], RUNTIME.parent, lambda: check_stop(stop))
+        jobs = make_jobs(request["files"], request["output"], options, stop, update, auto_ocr)
+        backends = None
+        if any(job.result is None and job.options["mode"] != "ocr" for job in jobs):
+            emit("status", text="Проверяем установленный MarkItDown…")
+            backends = Backends(stop)
         if backends and not options["plugins"]:
-            pending = {frozenset(extras) for _, _, extras, result in jobs
-                       if result is None and not backends.available(extras)}
+            pending = {frozenset(job.extras) for job in jobs if job.result is None
+                       and job.options["mode"] != "ocr" and not backends.available(job.extras)}
             if len(pending) > 1:
                 try:
                     backends.select(set().union(*pending))
@@ -569,33 +613,38 @@ def run():
 
         current = None
         markdown = work / "content.md"
-        for index, (path, output, extras, result) in enumerate(jobs):
+        for index, item in enumerate(jobs):
             check_stop(stop)
-            if result is not None:
-                emit("file", index=index, **result)
+            if item.result is not None:
+                emit("file", index=index, **item.result)
                 continue
+            path, extras, job_options = item.path, item.extras, item.options
             emit("start", index=index, text=f"Обработка · {path.name}")
-            job = {"action": "convert", "file": str(path), "markdown_path": str(markdown), "options": options}
+            job = {"action": "convert", "file": str(path), "markdown_path": str(markdown), "options": job_options}
             try:
-                if backends is None:
-                    result = run_ocr(request["app"], path, options, markdown, stop)
+                if job_options["mode"] == "ocr":
+                    result = run_ocr(request["app"], path, job_options, markdown, stop)
                 else:
-                    candidate = backends.select(extras, options["plugins"])
+                    candidate = backends.select(extras, job_options["plugins"])
                     if current != candidate:
                         report_backend(candidate)
                         current = candidate
                     result = call_worker(candidate["python"], candidate["folder"], job, 600, stop)
                     missing = set(result.get("missing", [])) - extras
-                    if missing and options["mode"] == "local" and not options["plugins"]:
+                    if missing and job_options["mode"] == "local" and not job_options["plugins"]:
                         candidate = backends.select(extras | missing)
                         report_backend(candidate)
                         current = candidate
                         result = call_worker(candidate["python"], candidate["folder"], job, 600, stop)
-                    if result.get("empty") and request.get("ocr_fallback") and path.suffix.lower() == ".pdf":
+                    if result.get("empty") and (auto_ocr or request.get("ocr_fallback")) and path.suffix.lower() == ".pdf":
                         emit("status", text=f"Распознаём скан · {path.name}")
-                        result = run_ocr(request["app"], path, options, markdown, stop)
+                        result = run_ocr(request["app"], path, job_options, markdown, stop)
                 if result.get("written"):
-                    result = save_markdown(markdown, output, options["skip"], stop)
+                    if update is not None:
+                        result = update.commit(path, item.plan, markdown,
+                                               lambda source, folder: staged_markdown(source, folder, stop))
+                    else:
+                        result = save_markdown(markdown, item.output, job_options["skip"], stop)
             except Stopped:
                 raise
             except subprocess.TimeoutExpired:

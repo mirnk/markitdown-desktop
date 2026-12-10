@@ -170,6 +170,9 @@
                                     <ComboBoxItem Content="Добавить номер к имени"/>
                                     <ComboBoxItem Content="Пропустить файл"/>
                                 </ComboBox>
+                                <Button x:Name="UpdateFolder" Content="Обновить папку…" Style="{StaticResource QuietButton}"
+                                        HorizontalAlignment="Left" Margin="0,10,0,0"
+                                        ToolTip="Обработать новые и изменившиеся файлы, сохраняя подпапки"/>
 
                                 <Border Height="1" Background="{StaticResource Line}" Margin="0,15"/>
                                 <TextBlock Text="Обработка" Style="{StaticResource SectionTitle}"/>
@@ -304,7 +307,9 @@
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                         <Ellipse x:Name="EngineDot" Width="7" Height="7" Fill="{StaticResource Muted}" Margin="0,0,6,0"/>
                         <TextBlock x:Name="EngineStatus" Style="{StaticResource MutedText}" FontSize="12"/>
-                        <TextBlock x:Name="AppVersion" Style="{StaticResource MutedText}" FontSize="12" Margin="12,0,0,0"/>
+                        <Button x:Name="AppVersion" Style="{StaticResource QuietButton}" FontSize="12" MinHeight="0"
+                                Padding="7,2" Margin="10,0,0,0" ToolTip="Проверить обновления программы"
+                                AutomationProperties.Name="Проверить обновления программы"/>
                     </StackPanel>
                 </Grid>
             </Grid>

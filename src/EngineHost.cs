@@ -20,38 +20,53 @@ namespace MarkItDownDesktop
         {
             string home = Program.DataDirectory;
             string runtime = Path.Combine(home, "runtime-" + Program.Version);
-            if (Directory.Exists(runtime))
+            var assembly = Assembly.GetExecutingAssembly();
+            using (var archive = new ZipArchive(assembly.GetManifestResourceStream("python.zip"), ZipArchiveMode.Read))
             {
-                SyncEngine(runtime);
-                return runtime;
-            }
+                if (File.Exists(Path.Combine(runtime, "pip.whl")) && archive.Entries.All(entry =>
+                    entry.Name.Length == 0 || File.Exists(Path.Combine(runtime, entry.FullName))))
+                {
+                    SyncScript(runtime, "engine.py");
+                    SyncScript(runtime, "folder_update.py");
+                    return runtime;
+                }
 
-            Directory.CreateDirectory(home);
-            string stage = Path.Combine(home, "runtime-setup-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(stage);
-            try
-            {
-                var assembly = Assembly.GetExecutingAssembly();
-                using (var archive = new ZipArchive(assembly.GetManifestResourceStream("python.zip"), ZipArchiveMode.Read))
+                string stage = Path.Combine(home, "runtime-setup-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(stage);
+                try
                 {
                     archive.ExtractToDirectory(stage);
+                    Extract(assembly, "pip.whl", stage);
+                    // Keep the worker scripts away from .pyd files so they can also run under system Python.
+                    string scripts = Path.Combine(stage, "scripts");
+                    Directory.CreateDirectory(scripts);
+                    Extract(assembly, "engine.py", scripts);
+                    Extract(assembly, "folder_update.py", scripts);
+                    string pathFile = Directory.GetFiles(stage, "python*._pth")[0];
+                    File.AppendAllText(pathFile, Environment.NewLine + "pip.whl" + Environment.NewLine, Utf8);
+
+                    if (Directory.Exists(runtime))
+                    {
+                        // Restore the bundled files in place to keep any downloaded MarkItDown packages.
+                        foreach (string file in Directory.EnumerateFiles(stage, "*", SearchOption.AllDirectories))
+                        {
+                            string target = Path.Combine(runtime, file.Substring(stage.Length + 1));
+                            Directory.CreateDirectory(Path.GetDirectoryName(target));
+                            if (File.Exists(target))
+                                File.Replace(file, target, null);
+                            else
+                                File.Move(file, target);
+                        }
+                    }
+                    else
+                        Directory.Move(stage, runtime);
+                    return runtime;
                 }
-                Extract(assembly, "pip.whl", stage);
-                // A system Python may run this script; keep its directory free of .pyd files
-                // from the bundled interpreter, which would otherwise shadow system modules.
-                string scripts = Path.Combine(stage, "scripts");
-                Directory.CreateDirectory(scripts);
-                Extract(assembly, "engine.py", scripts);
-                // The isolated embeddable distribution keeps its standard path; make the bundled pip wheel importable.
-                string pathFile = Directory.GetFiles(stage, "python*._pth")[0];
-                File.AppendAllText(pathFile, Environment.NewLine + "pip.whl" + Environment.NewLine, Utf8);
-                Directory.Move(stage, runtime);
-                return runtime;
-            }
-            finally
-            {
-                if (Directory.Exists(stage))
-                    Directory.Delete(stage, true);
+                finally
+                {
+                    if (Directory.Exists(stage))
+                        Directory.Delete(stage, true);
+                }
             }
         }
 
@@ -62,13 +77,13 @@ namespace MarkItDownDesktop
                 input.CopyTo(output);
         }
 
-        private static void SyncEngine(string runtime)
+        private static void SyncScript(string runtime, string name)
         {
             string scripts = Path.Combine(runtime, "scripts");
             Directory.CreateDirectory(scripts);
-            string path = Path.Combine(scripts, "engine.py");
+            string path = Path.Combine(scripts, name);
             byte[] content;
-            using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("engine.py"))
+            using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
             using (var data = new MemoryStream())
             {
                 resource.CopyTo(data);

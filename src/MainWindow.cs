@@ -55,12 +55,18 @@ namespace MarkItDownDesktop
             progress = Get<ProgressBar>("Progress");
             method = Get<ComboBox>("Method");
             queue.ItemsSource = rows;
-            Get<TextBlock>("AppVersion").Text = "v" + Program.Version + Program.EditionLabel;
+            Get<Button>("AppVersion").Content = "v" + Program.Version + Program.EditionLabel;
             Get<TextBlock>("EngineStatus").Text = "Проверяем MarkItDown";
 
             Get<Button>("AddFiles").Click += async (sender, e) => await PickFiles();
             Get<Button>("AddFolder").Click += async (sender, e) => await PickFolder(true);
             Get<Button>("ChooseFolder").Click += async (sender, e) => await PickFolder(false);
+            Get<Button>("UpdateFolder").Click += async (sender, e) => await UpdateFolder();
+            Get<Button>("AppVersion").Click += (sender, e) =>
+            {
+                if (operation == null && !adding && ReleaseUpdateDialog.Show(View))
+                    View.Close();
+            };
             Get<Button>("ResetFolder").Click += (sender, e) => SetOutputFolder("");
             Get<Button>("ClearQueue").Click += (sender, e) => { rows.Clear(); QueueChanged(); };
             Get<Button>("CheckEngine").Click += async (sender, e) => await RunEngine("prepare");
@@ -109,6 +115,12 @@ namespace MarkItDownDesktop
                 if (args.Length != 0)
                     await AddPaths(args);
                 await RunEngine("check");
+            };
+            View.Loaded += async (sender, e) =>
+            {
+                var update = await ReleaseUpdate.CheckDailyAsync();
+                if (update != null && View.IsLoaded)
+                    Get<Button>("AppVersion").Content = "Обновление " + update.Version;
             };
 
             UpdateMode();
@@ -192,6 +204,8 @@ namespace MarkItDownDesktop
             Get<Button>("AddFolder").IsEnabled = CanEdit;
             Get<Button>("ResetFolder").IsEnabled = outputFolder.Length != 0;
             Get<Button>("ClearQueue").IsEnabled = CanEdit && rows.Count != 0;
+            Get<Button>("UpdateFolder").IsEnabled = operation == null && !adding;
+            Get<Button>("AppVersion").IsEnabled = operation == null && !adding;
             Get<Button>("CheckEngine").IsEnabled = operation == null && !adding;
             Get<Button>("ListPlugins").IsEnabled = operation == null && !adding;
             Get<StackPanel>("Modes").IsEnabled = !converting;
@@ -261,6 +275,65 @@ namespace MarkItDownDesktop
             e.Effects = allowed ? DragDropEffects.Copy : DragDropEffects.None;
             queueCard.BorderBrush = Brush(allowed ? "Accent" : "Line");
             e.Handled = true;
+        }
+
+        private async Task UpdateFolder()
+        {
+            if (operation != null || adding)
+                return;
+            var profile = FolderUpdateDialog.Pick(View);
+            if (profile == null)
+                return;
+            string[] paths = null;
+            operation = new CancellationTokenSource();
+            CancellationToken stop = operation.Token;
+            converting = true;
+            SetStatus("Ищем файлы в папке и подпапках…");
+            UpdateControls();
+            try
+            {
+                char[] separators = { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar };
+                string exclude = profile.Source.TrimEnd(separators).Equals(profile.Output.TrimEnd(separators),
+                    StringComparison.OrdinalIgnoreCase) ? null : profile.Output;
+                paths = await Task.Run(() => ExplorerConversion.CollectFiles(new[] { profile.Source }, exclude, stop));
+                stop.ThrowIfCancellationRequested();
+            }
+            catch (OperationCanceledException) { SetStatus("Обновление остановлено"); }
+            catch (Exception error) { SetStatus(error.Message); }
+            finally
+            {
+                operation.Dispose();
+                operation = null;
+                converting = false;
+                UpdateControls();
+            }
+            if (closeRequested)
+            {
+                View.Close();
+                return;
+            }
+            if (paths == null)
+                return;
+            if (paths.Length == 0)
+            {
+                SetStatus("В исходной папке и её подпапках нет поддерживаемых файлов.");
+                return;
+            }
+            var known = rows.ToDictionary(row => row.Source, StringComparer.OrdinalIgnoreCase);
+            var batch = new List<ConversionRow>();
+            foreach (string path in paths)
+            {
+                ConversionRow row;
+                if (!known.TryGetValue(path, out row))
+                {
+                    row = new ConversionRow(path);
+                    rows.Add(row);
+                }
+                batch.Add(row);
+            }
+            QueueChanged();
+            await RunEngine("convert", batch.ToArray(),
+                new Dictionary<string, object> { { "language", "" } }, profile);
         }
 
         private async Task AddPaths(IEnumerable<string> inputs)
@@ -493,7 +566,8 @@ namespace MarkItDownDesktop
             UpdateControls();
         }
 
-        private async Task RunEngine(string action, ConversionRow[] batch = null, Dictionary<string, object> options = null)
+        private async Task RunEngine(string action, ConversionRow[] batch = null, Dictionary<string, object> options = null,
+            FolderUpdateProfile folder = null)
         {
             if (operation != null)
                 return;
@@ -502,8 +576,13 @@ namespace MarkItDownDesktop
             if (converting)
             {
                 request.Add("files", batch.Select(row => row.Source).ToArray());
-                request.Add("output", IsAdvanced ? outputFolder : "");
+                request.Add("output", folder == null ? (IsAdvanced ? outputFolder : "") : folder.Output);
                 request.Add("options", options);
+                if (folder != null)
+                {
+                    request.Add("update_source", folder.Source);
+                    request.Add("auto_ocr", true);
+                }
                 foreach (var row in batch)
                     row.Update("Pending");
             }
@@ -623,6 +702,11 @@ namespace MarkItDownDesktop
                 row.Update("Empty", detail: EngineHost.ReadText(message, "empty"));
             else if (message.ContainsKey("skipped"))
                 row.Update("Skipped", detail: "Файл с таким именем уже есть.\r\n" + EngineHost.ReadText(message, "skipped"));
+            else if (message.ContainsKey("unchanged"))
+                row.Update("Unchanged", output: EngineHost.ReadText(message, "unchanged"));
+            else if (message.ContainsKey("conflict"))
+                row.Update("Conflict", detail: "В Markdown есть ручные правки. Существующий файл сохранён.\r\n"
+                    + EngineHost.ReadText(message, "conflict"));
             else
                 row.Update("Failed", detail: EngineHost.ReadText(message, "error"));
         }
@@ -638,6 +722,10 @@ namespace MarkItDownDesktop
                 outcome.Add("Без текста " + count);
             if (counts.TryGetValue("Skipped", out count))
                 outcome.Add("Пропущено " + count);
+            if (counts.TryGetValue("Unchanged", out count))
+                outcome.Add("Без изменений " + count);
+            if (counts.TryGetValue("Conflict", out count))
+                outcome.Add("Конфликтов " + count);
             if (counts.TryGetValue("Failed", out count))
                 outcome.Add("Ошибок " + count);
             if (stopped)

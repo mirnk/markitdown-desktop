@@ -38,6 +38,7 @@ Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\MarkItDown Desktop"; Filename: "{app}\MarkItDown-Desktop.exe"
+Name: "{usersendto}\{cm:ExplorerVerb}"; Filename: "{app}\MarkItDown-Desktop.exe"; Parameters: "--convert-here"
 
 [Registry]
 #include RegistryFile

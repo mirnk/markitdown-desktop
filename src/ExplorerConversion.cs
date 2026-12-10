@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -10,76 +11,117 @@ namespace MarkItDownDesktop
 {
     internal static class ExplorerConversion
     {
-        internal static int Run(string[] args)
+        private static readonly HashSet<string> Formats = ReadFormats();
+
+        internal static int Run(string[] inputs)
         {
             try
             {
-                if (args.Length != 2)
-                    throw new ArgumentException("Выберите один исходный файл.");
-                ConvertAsync(args[1]).GetAwaiter().GetResult();
+                ConvertAsync(inputs).GetAwaiter().GetResult();
                 return 0;
             }
             catch (Exception error)
             {
-                MessageBox.Show(error.Message, Program.Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+                ShowError(error);
                 return 1;
             }
         }
 
-        internal static async Task<string> ConvertAsync(string input)
+        private static void ShowError(Exception error)
         {
-            string source = Path.GetFullPath(input);
-            string extension = Path.GetExtension(source);
-            if (!Supports(extension))
-                throw new ArgumentException("Преобразование через Проводник недоступно для этого типа файла.");
-            if (!File.Exists(source))
-                throw new FileNotFoundException("Исходный файл не найден или недоступен.");
+            MessageBox.Show(error.Message, Program.Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
 
+        private static async Task ConvertAsync(IEnumerable<string> inputs)
+        {
+            string[] files = await Task.Run(() => CollectFiles(inputs, null, CancellationToken.None)).ConfigureAwait(false);
+            if (files.Length == 0)
+                throw new ArgumentException("Выберите поддерживаемые документы, изображения или папки с ними.");
             var request = new Dictionary<string, object>
             {
                 { "action", "convert" },
-                { "files", new[] { source } },
+                { "files", files },
                 { "output", "" },
-                { "ocr_fallback", extension.Equals(".pdf", StringComparison.OrdinalIgnoreCase) },
-                { "options", new Dictionary<string, object>
-                    {
-                        { "mode", WindowsOcr.IsImage(extension) ? "ocr" : "local" },
-                        { "language", "" }
-                    }
-                }
+                { "auto_ocr", true },
+                { "options", new Dictionary<string, object> { { "language", "" } } }
             };
-            var result = new ConversionResult();
+            var result = new ConversionResult(files);
             await EngineHost.RunAsync(request, result, CancellationToken.None).ConfigureAwait(false);
-            if (String.IsNullOrEmpty(result.Output))
-                throw new InvalidOperationException(String.IsNullOrEmpty(result.Error)
-                    ? "Не удалось создать файл Markdown." : result.Error);
-            return result.Output;
+            if (!String.IsNullOrEmpty(result.Error))
+                throw new InvalidOperationException(result.Error);
+            if (result.Failures.Count > 0)
+            {
+                string details = String.Join("\r\n\r\n", result.Failures.Take(5));
+                if (result.Failures.Count > 5)
+                    details += "\r\n\r\nДругих ошибок: " + (result.Failures.Count - 5);
+                throw new InvalidOperationException(details);
+            }
         }
 
-        private static bool Supports(string extension)
+        internal static string[] CollectFiles(IEnumerable<string> inputs, string excludedDirectory, CancellationToken stop)
         {
+            var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var pending = new Stack<string>(inputs.Select(Path.GetFullPath));
+            char[] separators = { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar };
+            string exclude = excludedDirectory == null ? null : Path.GetFullPath(excludedDirectory).TrimEnd(separators);
+            while (pending.Count != 0)
+            {
+                stop.ThrowIfCancellationRequested();
+                string path = pending.Pop();
+                if (File.Exists(path))
+                {
+                    if (Formats.Contains(Path.GetExtension(path)))
+                        files.Add(path);
+                    continue;
+                }
+                if (!Directory.Exists(path) || !visited.Add(path)
+                    || (exclude != null && path.TrimEnd(separators).Equals(exclude, StringComparison.OrdinalIgnoreCase))
+                    || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                    continue;
+                foreach (string child in Directory.EnumerateFileSystemEntries(path))
+                {
+                    stop.ThrowIfCancellationRequested();
+                    pending.Push(child);
+                }
+            }
+            return files.OrderBy(path => path, StringComparer.CurrentCultureIgnoreCase).ToArray();
+        }
+
+        private static HashSet<string> ReadFormats()
+        {
+            var formats = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             using (var reader = new StreamReader(Assembly.GetExecutingAssembly().GetManifestResourceStream("explorer-formats.txt")))
             {
                 string line;
                 while ((line = reader.ReadLine()) != null)
-                    if (extension.Equals(line.Trim(), StringComparison.OrdinalIgnoreCase))
-                        return true;
+                    formats.Add(line.Trim());
             }
-            return false;
+            return formats;
         }
 
         private sealed class ConversionResult : IProgress<Dictionary<string, object>>
         {
-            internal string Output;
+            private readonly string[] files;
+            internal readonly List<string> Failures = new List<string>();
             internal string Error;
+
+            internal ConversionResult(string[] files)
+            {
+                this.files = files;
+            }
 
             public void Report(Dictionary<string, object> message)
             {
                 switch (EngineHost.ReadText(message, "event"))
                 {
                     case "file":
-                        Output = EngineHost.ReadText(message, "output");
-                        Error = EngineHost.ReadText(message, message.ContainsKey("empty") ? "empty" : "error");
+                        if (!message.ContainsKey("output"))
+                        {
+                            int index = (int)message["index"];
+                            string detail = EngineHost.ReadText(message, message.ContainsKey("empty") ? "empty" : "error");
+                            Failures.Add(Path.GetFileName(files[index]) + "\r\n" + detail);
+                        }
                         break;
                     case "error":
                         Error = EngineHost.ReadText(message, "text");

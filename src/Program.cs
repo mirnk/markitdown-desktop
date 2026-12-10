@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -19,20 +20,29 @@ namespace MarkItDownDesktop
 {
     internal static class Program
     {
-        internal const string Version = "2.1.0";
+        internal const string Version = "2.2.0";
         internal const string Title = "MarkItDown Desktop";
 #if PORTABLE
         internal const string EditionLabel = " · Portable";
-        internal static readonly string DataDirectory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "MarkItDownData");
+        internal static readonly bool Portable = true;
 #else
         internal const string EditionLabel = "";
-        internal static readonly string DataDirectory = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MarkItDownDesktop");
+        internal static readonly bool Portable = false;
 #endif
+        internal static readonly string DataDirectory = DataDirectoryFor(AppDomain.CurrentDomain.BaseDirectory);
 
-        internal static string MutexName(string role)
+        internal static string DataDirectoryFor(string appFolder)
         {
-            string path = Path.GetFullPath(DataDirectory).ToUpperInvariant();
+#if PORTABLE
+            return Path.Combine(appFolder, "MarkItDownData");
+#else
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MarkItDownDesktop");
+#endif
+        }
+
+        internal static string MutexName(string role, string directory = null)
+        {
+            string path = Path.GetFullPath(directory ?? DataDirectory).ToUpperInvariant();
             using (var sha = SHA256.Create())
                 return @"Global\MarkItDownDesktop-" + role + "-" +
                     BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(path))).Replace("-", "");
@@ -50,7 +60,14 @@ namespace MarkItDownDesktop
                 return exitCode;
             }
             if (args.Length != 0 && args[0] == "--convert-here")
-                return ExplorerConversion.Run(args);
+                return ExplorerConversion.Run(args.Skip(1).ToArray());
+            if (args.Length == 1 && args[0] == "--apply-release")
+                return ReleaseUpdate.Apply();
+            if (args.Length == 2 && args[0] == "--finish-update")
+            {
+                ReleaseUpdate.Finish(args[1]);
+                args = new string[0];
+            }
 
             bool firstInstance;
             using (var mutex = new Mutex(true, MutexName("Window"), out firstInstance))
